@@ -1,15 +1,11 @@
 using BepInEx;
-using BepInEx.Configuration;
-using BepInEx.Logging;
 using HarmonyLib;
 using KoboldSharp;
 using System;
 using System.Diagnostics;
-using System.Globalization;
-using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text;
-using System.Threading;
+
+[assembly: InternalsVisibleTo("PromptLoggerChecks")]
 
 namespace SilverpineMods.LLMPromptLogger;
 
@@ -18,259 +14,111 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "renegadex.silverpine.llmpromptlogger";
     public const string PluginName = "LLM Prompt Logger";
-    public const string PluginVersion = "1.0.0";
+    public const string PluginVersion = "1.0.1";
 
-    private static readonly ConditionalWeakTable<GenParams, PendingRequest>
-        PendingRequests = new();
-    private static readonly object PendingLock = new();
-    private static readonly object FileLock = new();
-    private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
-
-    private static ConfigEntry<bool> captureEnabled = null!;
-    private static ConfigEntry<bool> writeToBepInExLog = null!;
-    private static ConfigEntry<bool> writeToFile = null!;
-    private static ConfigEntry<string> outputDirectory = null!;
-    private static ManualLogSource log = null!;
-    private static string sessionLogPath = "";
-    private static long nextRequestId;
-    private static bool fileLoggingFailed;
-
-    private sealed class PendingRequest
-    {
-        internal long Id { get; }
-        internal DateTime CreatedUtc { get; }
-
-        internal PendingRequest(long id)
-        {
-            Id = id;
-            CreatedUtc = DateTime.UtcNow;
-        }
-    }
+    internal static PromptLog? Session { get; set; }
 
     private void Awake()
     {
-        log = Logger;
-        captureEnabled = Config.Bind(
-            "General",
-            "Enabled",
-            true,
-            "Capture prompts immediately before an LLM generation request.");
-        writeToBepInExLog = Config.Bind(
-            "Output",
-            "WriteToBepInExLog",
-            true,
-            "Write each full prompt to the normal BepInEx log.");
-        writeToFile = Config.Bind(
-            "Output",
-            "WriteToFile",
-            true,
-            "Write each full prompt to a dedicated per-session log file.");
-        outputDirectory = Config.Bind(
-            "Output",
-            "Directory",
-            "LLMPromptLogs",
-            "Absolute path, or a path relative to the BepInEx directory.");
+        using var process = Process.GetCurrentProcess();
+        var session = new PromptLog(Config, Logger, Paths.BepInExRootPath, process.Id);
+        Session = session;
+        // Silverpine destroys the entry component during bootstrap.
+        UnityEngine.Application.quitting += session.Shutdown;
 
-        InitializeSessionLog();
-        Harmony.CreateAndPatchAll(typeof(Plugin).Assembly, PluginGuid);
+        var harmony = new Harmony(PluginGuid);
+        Install(typeof(LogApiPromptPatch));
+        if (Install(typeof(GenerationScope)))
+            Install(typeof(LogKoboldPromptPatch));
+        session.Announce();
 
-        Logger.LogInfo(
-            writeToFile.Value && !fileLoggingFailed
-                ? $"Prompt capture installed. Session log: {sessionLogPath}"
-                : "Prompt capture installed. Dedicated file logging is disabled.");
-    }
-
-    private static void InitializeSessionLog()
-    {
-        if (!writeToFile.Value)
-            return;
-
-        try
+        bool Install(Type patch)
         {
-            string configuredPath = outputDirectory.Value.Trim();
-            if (configuredPath.Length == 0)
-                configuredPath = "LLMPromptLogs";
-
-            string directory = Path.IsPathRooted(configuredPath)
-                ? configuredPath
-                : Path.Combine(Paths.BepInExRootPath, configuredPath);
-            directory = Path.GetFullPath(directory);
-            Directory.CreateDirectory(directory);
-
-            string fileName = string.Format(
-                CultureInfo.InvariantCulture,
-                "prompts-{0:yyyyMMdd-HHmmss}-pid{1}.log",
-                DateTime.Now,
-                Process.GetCurrentProcess().Id);
-            sessionLogPath = Path.Combine(directory, fileName);
-        }
-        catch (Exception exception)
-        {
-            fileLoggingFailed = true;
-            log.LogError(
-                "Could not initialize the dedicated prompt log; LLM " +
-                $"requests will continue normally. {exception}");
-        }
-    }
-
-    internal static void MarkGeneration(GenParams parameters)
-    {
-        if (!captureEnabled.Value || parameters == null)
-            return;
-
-        var pending = new PendingRequest(
-            Interlocked.Increment(ref nextRequestId));
-        lock (PendingLock)
-        {
-            PendingRequests.Remove(parameters);
-            PendingRequests.Add(parameters, pending);
-        }
-    }
-
-    internal static void CaptureApiRequest(GenParams parameters)
-    {
-        Capture(parameters, "API chat/completions", requirePending: false);
-    }
-
-    internal static void CaptureSerializedGeneration(GenParams parameters)
-    {
-        string route = "Local Kobold /api/v1/generate";
-        try
-        {
-            if (InferenceServerSetupHandler.Instance.remoteMode)
-                route = "Remote Kobold /api/v1/generate";
-        }
-        catch
-        {
-            // Route metadata is optional; prompt capture must remain harmless.
-        }
-
-        Capture(parameters, route, requirePending: true);
-    }
-
-    private static void Capture(
-        GenParams parameters,
-        string route,
-        bool requirePending)
-    {
-        if (parameters == null)
-            return;
-
-        PendingRequest? pending = null;
-        lock (PendingLock)
-        {
-            if (PendingRequests.TryGetValue(parameters, out pending))
-                PendingRequests.Remove(parameters);
-        }
-
-        if (!captureEnabled.Value || (requirePending && pending == null))
-            return;
-
-        pending ??= new PendingRequest(
-            Interlocked.Increment(ref nextRequestId));
-
-        try
-        {
-            string entry = FormatEntry(pending, route, parameters);
-            if (writeToBepInExLog.Value)
-                log.LogInfo(Environment.NewLine + entry);
-
-            if (writeToFile.Value && !fileLoggingFailed)
+            try
             {
-                lock (FileLock)
-                {
-                    File.AppendAllText(
-                        sessionLogPath,
-                        entry + Environment.NewLine,
-                        Utf8WithoutBom);
-                }
+                harmony.CreateClassProcessor(patch).Patch();
+                return true;
             }
-        }
-        catch (Exception exception)
-        {
-            // A debugging aid must never be able to break an LLM request.
-            if (!fileLoggingFailed)
+            catch (Exception error)
             {
-                fileLoggingFailed = true;
-                log.LogError(
-                    "Could not write an LLM prompt; generation will continue " +
-                    $"normally. {exception}");
+                session.Report($"Could not install {patch.Name}. {error}");
+                return false;
             }
         }
     }
-
-    private static string FormatEntry(
-        PendingRequest pending,
-        string route,
-        GenParams parameters)
-    {
-        string prompt = parameters.prompt ?? "<null>";
-        var builder = new StringBuilder(prompt.Length + 512);
-        builder.Append("================ LLM REQUEST #")
-            .Append(pending.Id.ToString("D6", CultureInfo.InvariantCulture))
-            .AppendLine(" ================")
-            .Append("Timestamp (UTC): ")
-            .AppendLine(DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture))
-            .Append("Queued (UTC):    ")
-            .AppendLine(pending.CreatedUtc.ToString("O", CultureInfo.InvariantCulture))
-            .Append("Route:           ")
-            .AppendLine(route)
-            .Append("Dialog:          ")
-            .AppendLine(parameters.isDialog.ToString())
-            .Append("Reasoning:       ")
-            .AppendLine(parameters.useReasoning.ToString())
-            .Append("Max length:      ")
-            .AppendLine(parameters.max_length.ToString(CultureInfo.InvariantCulture))
-            .Append("Prompt chars:    ")
-            .AppendLine(prompt.Length.ToString(CultureInfo.InvariantCulture))
-            .Append("Grammar:         ")
-            .AppendLine(string.IsNullOrEmpty(parameters.grammar)
-                ? "<none>"
-                : parameters.grammar)
-            .AppendLine("---------------- PROMPT BEGIN ----------------")
-            .Append(prompt);
-
-        if (!prompt.EndsWith("\n", StringComparison.Ordinal))
-            builder.AppendLine();
-
-        builder.AppendLine("----------------- PROMPT END -----------------")
-            .AppendLine();
-        return builder.ToString();
-    }
 }
 
-[HarmonyPatch(typeof(KoboldClient), nameof(KoboldClient.Generate))]
-internal static class TrackGenerationPatch
-{
-    [HarmonyPriority(Priority.First)]
-    private static void Prefix(GenParams __0)
-    {
-        Plugin.MarkGeneration(__0);
-    }
-}
-
-[HarmonyPatch(
-    typeof(APIModelHandler),
-    nameof(APIModelHandler.GetChatCompletion))]
+[HarmonyPatch(typeof(APIModelHandler), nameof(APIModelHandler.GetChatCompletion),
+    new[] { typeof(GenParams) })]
 internal static class LogApiPromptPatch
 {
-    // Run before endpoint replacement plugins that may skip Silverpine's
-    // original API implementation.
-    [HarmonyPriority(Priority.First)]
+    // Observe the game's prompt after budget adjustments and before any provider
+    // can replace the original handler or rewrite the request.
+    [HarmonyAfter("renegadex.silverpine.npcresponsemultiplier")]
+    [HarmonyBefore("com.silverpine.novelai-endpoint", "saelac.silverpine.localllmendpoint")]
+    [HarmonyPriority(Priority.High)]
     private static void Prefix(GenParams __0)
     {
-        Plugin.CaptureApiRequest(__0);
+        var queued = GenerationScope.Take(__0);
+        Plugin.Session?.Capture(__0, "API chat/completions", queued);
     }
 }
 
-[HarmonyPatch(typeof(GenParams), nameof(GenParams.GetJson))]
-internal static class LogSerializedKoboldPromptPatch
+// In Silverpine 1.7.3 Generate dispatches or serializes before its first await.
+// Leave MoveNext untouched: re-emitting its nested exception handlers under
+// HarmonyX can complete a failed Task twice. Each invocation restores the
+// previous scope even on a synchronous exception or an early return.
+[HarmonyPatch(typeof(KoboldClient), nameof(KoboldClient.Generate), new[] { typeof(GenParams) })]
+internal static class GenerationScope
 {
-    // A postfix proves serialization actually occurred. The pending marker
-    // excludes GetJson calls made only for token counting.
-    [HarmonyPriority(Priority.Last)]
-    private static void Postfix(GenParams __instance)
+    [ThreadStatic] private static Scope current;
+
+    internal readonly struct Scope
     {
-        Plugin.CaptureSerializedGeneration(__instance);
+        internal readonly GenParams? Request;
+        internal readonly DateTime Started;
+
+        internal Scope(GenParams request)
+        {
+            Request = request;
+            Started = DateTime.UtcNow;
+        }
+    }
+
+    [HarmonyPriority(Priority.Last)]
+    private static void Prefix(GenParams __0, out Scope __state)
+    {
+        __state = current;
+        current = __0 != null && Plugin.Session?.IsRecording == true ? new Scope(__0) : default;
+    }
+
+    [HarmonyPriority(Priority.First)]
+    private static void Finalizer(Scope __state) => current = __state;
+
+    internal static DateTime? Take(GenParams? request)
+    {
+        if (request == null || !ReferenceEquals(request, current.Request))
+            return null;
+
+        var started = current.Started;
+        current = default;
+        return started;
+    }
+}
+
+[HarmonyPatch(typeof(GenParams), nameof(GenParams.GetJson), new Type[] { })]
+internal static class LogKoboldPromptPatch
+{
+    [HarmonyPriority(Priority.Last)]
+    private static void Postfix(GenParams __instance, string __result)
+    {
+        // No global markers. Token counting and standalone serialization
+        // normally return here before inspecting any game or config state.
+        if (string.IsNullOrEmpty(__result) || GenerationScope.Take(__instance) is not DateTime queued)
+            return;
+
+        Plugin.Session?.Capture(__instance, InferenceServerSetupHandler.Instance?.remoteMode == true
+            ? "Remote Kobold /api/v1/generate"
+            : "Local Kobold /api/v1/generate", queued);
     }
 }
